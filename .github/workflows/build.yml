@@ -22,11 +22,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK components
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      # 不再用 android-actions/setup-android：runner 自带 SDK，那一步在 ubuntu-latest 上经常红
+      - name: Ensure Android SDK platform 34
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK=$SDK"
+          ls "$SDK/platforms" 2>/dev/null || true
+          if [ ! -d "$SDK/platforms/android-34" ]; then
+            SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$SM" ] || SM=$(find "$SDK" -name sdkmanager -type f 2>/dev/null | head -1)
+            echo "sdkmanager=$SM"
+            yes | "$SM" --licenses > /dev/null 2>&1 || true
+            "$SM" "platforms;android-34" "build-tools;34.0.0"
+          fi
 
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
