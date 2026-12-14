@@ -5,10 +5,10 @@ import android.telephony.TelephonyManager;
 import android.util.Log;
 
 import java.io.File;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -18,63 +18,29 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * VCommFix-LSP  (v2: sniffer + SIM responder)
+ * VCommFix-LSP  (v3: 懒加载 ClassLoader 捕获 + SIM responder)
  *
- * 目标：修复 ColorOS「通信共享」情况 3
- *   平板拿不到 SIM -> VCOMM_SIM_LOAD_STATE=0 / GET_ICC_STATUS 无应答
- *   根因：手机侧应答 3002(RADIO_SIM_STATUS_REQUEST) 的实现原本在 vendor
- *         libqcrilNr.so 的 VirtualRILService 里（小米 vendor 没有），
- *         Java 层 com.oplus.virtualcomm 只是转发，所以没人回 3003。
- *   做法：在 com.oplus.virtualcomm 进程里 hook DMTP 入站分发
- *         OplusTelephonyDmtpClient#onReceive(DmtpMessageWrap)，
- *         命中 msgId=3002 就自己组一个 VirtualTelephony$IccCardStatusResponse，
- *         通过 DmtpProviderClient#sendResponse(wrap, byte[]) 直接回给平板。
+ * 为什么要 v3：
+ *   实机验证发现 com.oplus.virtualcomm 没有独立进程，OplusVirtualComm.apk 的 dex/vdex
+ *   是被 com.android.phone(uid 1001) 进程动态加载的（/proc/<pid>/maps 里能看到
+ *   OplusVirtualComm.vdex）。所以：
+ *     - LSPosed 作用域只需要勾 com.android.phone（system 不用勾）
+ *     - v2 用 lp.classLoader 找类全部 "class NOT found"
+ *   v3 改为 hook ClassLoader.loadClass，看到 "com.oplus.virtualcomm." 前缀就用那个
+ *   ClassLoader 去装 sniffer + responder。
  *
- * 以下签名/常量全部来自设备上 dexdump 反汇编 OplusVirtualComm.apk（classes.dex）实测：
+ * 签名来源：设备上 dexdump 反汇编 OplusVirtualComm.apk/classes.dex 实测
+ *   DmtpRILMsgId: 3000 ICCIO_REQ / 3001 RSP / 3002 SIM_STATUS_REQ / 3003 RSP
+ *                 3004 IMSI_REQ / 3005 RSP
+ *   DmtpMessageWrap          字段 msgId:int  data:byte[]
+ *   DmtpProviderClient       onMessage(int, wrap)V  onReceive(wrap)V  sendResponse(wrap, byte[])I
+ *   OplusTelephonyDmtpClient extends DmtpProviderClient
+ *                           字段 mContext:Context  mHalSwitcher:IOplusHalSwitcher
+ *   VirtualTelephony$IccCardStatusResponse / $V1_2_CardStatus / $V1_0_CardStatus / $AppStatus
+ *   枚举：CardState CARD_PRESENT / AppType APPTYPE_USIM / AppState APPSTATE_READY
+ *         PersoSubstate PERSO_READY / PlatformType QCOM
  *
- *   vendor.oplus.hardware.communicationcenter.DmtpRILMsgId
- *     RADIO_SIM_ICCIO_REQUEST   = 3000      RADIO_SIM_ICCIO_RESPONSE  = 3001
- *     RADIO_SIM_STATUS_REQUEST  = 3002      RADIO_SIM_STATUS_RESPONSE = 3003
- *     RADIO_SIM_IMSI_REQUEST    = 3004      RADIO_SIM_IMSI_RESPONSE   = 3005
- *
- *   com.oplus.dmtp.client.DmtpMessageWrap
- *     字段 msgId:int / data:byte[] / msgType:byte / reply:int / local:boolean
- *
- *   com.oplus.dmtp.client.DmtpProviderClient
- *     onMessage(int, DmtpMessageWrap)V
- *     onReceive(DmtpMessageWrap)V          <- 子类 OplusTelephonyDmtpClient 实现
- *     sendResponse(DmtpMessageWrap, byte[])I   <- 回包入口
- *     sendRequestToPeer(int, byte[])V
- *
- *   com.oplus.virtualcomm.OplusTelephonyDmtpClient  extends DmtpProviderClient
- *     字段 mContext:Context  mHalSwitcher:IOplusHalSwitcher  mDeviceType:int
- *     方法 onReceive(DmtpMessageWrap)V   initial(Context)V   getHal()IOplusHalSwitcher
- *          toSend(int, byte[], IVirtualCommResponse)V
- *          toSendForProvider(boolean, String, int, byte[])V
- *
- *   com.oplus.virtualcomm.evolutionhal.IOplusHalWorker（原厂应答链路，小米缺失这一层）
- *     canSwitchToVirtualModem()Z   initialPhysicalSimStatus()V
- *     isPhysicalSlotPresent(int, IBooleanConsumer)V   isWorkingOnVirtualModem(int)Z
- *     onPrimarySlotChanged(int)V   onSimStatusChanged()V
- *     switchToVirtualModem(String, int)Z   switchToPhysicalModem(String)Z
- *
- *   com.oplus.virtualcomm.VirtualTelephony$IccCardStatusResponse
- *     setCardStatus(V1_2_CardStatus) / setError(Radio_Errno) / setPlatform(PlatformType) / setSerial(int)
- *   $V1_2_CardStatus : setBase(V1_0_CardStatus) / setIccid(String) / setAtr(ByteString) / setPhysicalSlotId(int)
- *   $V1_0_CardStatus : setCardState(CardState) / setUniversalPinState(PinState)
- *                      setGsmUmtsSubscriptionAppIndex(int) / setCdmaSubscriptionAppIndex(int)
- *                      setImsSubscriptionAppIndex(int) / addApplications(AppStatus)
- *   $AppStatus      : setAppType(AppType) / setAppState(AppState) / setPersoSubstate(PersoSubstate)
- *                     setPin1Replaced(int) / setPin1(PinState) / setPin2(PinState)
- *                     setAidPtr(String) / setAppLabelPtr(String)
- *   枚举：CardState{CARD_ABSENT,CARD_PRESENT,CARD_ERROR,CARD_RESTRICTED}
- *         AppType{APPTYPE_UNKNOWN,APPTYPE_SIM,APPTYPE_USIM,APPTYPE_RUIM,APPTYPE_CSIM,APPTYPE_ISIM}
- *         AppState{APPSTATE_UNKNOWN,APPSTATE_DETECTED,APPSTATE_PIN,APPSTATE_PUK,
- *                  APPSTATE_SUBSCRIPTION_PERSO,APPSTATE_READY}
- *         PersoSubstate{...PERSO_READY...}
- *         PlatformType{QCOM,MTK,ZEKU,UNKNOW}
- *
- * 开关：/data/adb/vcommfix_respond_off 存在 -> 只抓包不回包（方便对比）
+ * 开关：/data/adb/vcommfix_respond_off 存在 -> 只抓包不回包
  */
 public class VcommHook implements IXposedHookLoadPackage {
 
@@ -82,28 +48,27 @@ public class VcommHook implements IXposedHookLoadPackage {
 
     private static final String PKG_PHONE = "com.android.phone";
     private static final String PKG_VC = "com.oplus.virtualcomm";
+    private static final String PKG_VC2 = "com.oplus.virtualcomm2";
+    private static final String PKG_LINKER = "com.oplus.linker";
 
     private static final String CLS_VT = "com.oplus.virtualcomm.VirtualTelephony";
     private static final String CLS_PROVIDER = "com.oplus.dmtp.client.DmtpProviderClient";
     private static final String CLS_TEL_DMTP = "com.oplus.virtualcomm.OplusTelephonyDmtpClient";
     private static final String CLS_WRAP = "com.oplus.dmtp.client.DmtpMessageWrap";
 
-    /** DMTP radio 消息号（dexdump 实测常量） */
     private static final int MSG_ICCID_IO_REQ = 3000;
-    private static final int MSG_ICCID_IO_RSP = 3001;
     private static final int MSG_SIM_STATUS_REQ = 3002;
-    private static final int MSG_SIM_STATUS_RSP = 3003;
     private static final int MSG_IMSI_REQ = 3004;
-    private static final int MSG_IMSI_RSP = 3005;
 
     private static final String OFF_FLAG = "/data/adb/vcommfix_respond_off";
 
     private static final String[] WATCH_CLASSES = {
             "com.oplus.virtualcomm.OplusTelephonyDmtpClient",
-            "com.oplus.dmtp.client.DmtpClient",
-            "com.oplus.dmtp.client.DmtpClientMaster",
+            "com.oplus.virtualcomm.OplusVirtualCommunicator",
             "com.oplus.dmtp.client.DmtpProviderClient",
             "com.oplus.dmtp.client.DmtpChannelClient",
+            "com.oplus.dmtp.client.DmtpClient",
+            "com.oplus.dmtp.client.DmtpClientMaster",
             "com.oplus.virtualcomm.VirtualTelephony",
             "com.oplus.virtualcomm.TelephonyMsgId",
             "com.oplus.virtualcomm.VirtualTelephonyMsgId"
@@ -118,46 +83,107 @@ public class VcommHook implements IXposedHookLoadPackage {
     private static final HashMap<String, Integer> COUNTER = new HashMap<>();
     private static final AtomicInteger SERIAL = new AtomicInteger(1);
 
+    private static final HashSet<Integer> DONE_LOADERS = new HashSet<>();
+    private static final HashSet<Integer> SEEN_WRAPS = new HashSet<>();
+    private static final ThreadLocal<Boolean> IN_WATCH = new ThreadLocal<>();
+    private static volatile boolean WATCH_INSTALLED = false;
+
     // =====================================================================
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
-        boolean phone = PKG_PHONE.equals(lp.packageName);
-        boolean vc = PKG_VC.equals(lp.packageName);
-        if (!phone && !vc) return;
+        String p = lp.packageName;
+        boolean interesting = PKG_PHONE.equals(p) || PKG_VC.equals(p)
+                || PKG_VC2.equals(p) || PKG_LINKER.equals(p);
+        if (!interesting) return;
+        if (PKG_LINKER.equals(p)) {
+            // 设备互联只是顺带看一眼，不装任何 hook
+            log("loaded pkg=" + p + "（不挂钩子）");
+            return;
+        }
 
-        log("==== loaded pkg=" + lp.packageName + " process=" + lp.processName
+        log("==== loaded pkg=" + p + " process=" + lp.processName
                 + " respond=" + respondEnabled() + " ====");
 
-        sniffer(lp);
+        // 1) 直接在当前 ClassLoader 里试（有些版本 / 有些进程能直接找到）
+        installFromLoader(lp.classLoader, "direct");
 
-        if (vc) {
-            responder(lp);
-        } else {
-            log("(phone 进程只抓包，不代答)");
+        // 2) 关键：动态加载时抓住那个 ClassLoader
+        installClassWatch();
+    }
+
+    // -------------------------------------------------- ClassLoader 捕获器
+
+    private void installClassWatch() {
+        if (WATCH_INSTALLED) return;
+        WATCH_INSTALLED = true;
+        try {
+            XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.getThrowable() != null) return;
+                        if (Boolean.TRUE.equals(IN_WATCH.get())) return;
+                        Object a0 = param.args[0];
+                        if (!(a0 instanceof String)) return;
+                        String name = (String) a0;
+                        if (!name.startsWith("com.oplus.virtualcomm.")
+                                && !name.startsWith("com.oplus.dmtp.")) return;
+                        ClassLoader cl = (ClassLoader) param.thisObject;
+                        IN_WATCH.set(Boolean.TRUE);
+                        try {
+                            installFromLoader(cl, "loadClass:" + name);
+                        } finally {
+                            IN_WATCH.set(Boolean.FALSE);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("classwatch: hooked ClassLoader.loadClass");
+        } catch (Throwable t) {
+            log("classwatch install FAIL: " + t);
         }
+    }
+
+    private void installFromLoader(ClassLoader cl, String how) {
+        if (cl == null) return;
+        int id = System.identityHashCode(cl);
+        synchronized (DONE_LOADERS) {
+            if (DONE_LOADERS.contains(id)) return;
+        }
+
+        Class<?> tel = XposedHelpers.findClassIfExists(CLS_TEL_DMTP, cl);
+        if (tel == null) return;
+
+        synchronized (DONE_LOADERS) {
+            if (!DONE_LOADERS.add(id)) return;
+        }
+        log("loader HIT (" + how + "): " + cl + " -> " + tel.getName());
+        sniffer(cl);
+        responder(cl);
     }
 
     // ---------------------------------------------------------------- 抓包
 
-    private void sniffer(XC_LoadPackage.LoadPackageParam lp) {
+    private void sniffer(ClassLoader cl) {
         for (String cn : WATCH_CLASSES) {
             try {
-                Class<?> clazz = XposedHelpers.findClassIfExists(cn, lp.classLoader);
+                Class<?> clazz = XposedHelpers.findClassIfExists(cn, cl);
                 if (clazz == null) {
-                    log("class NOT found: " + cn);
+                    log("sniff: class NOT found: " + cn);
                     continue;
                 }
+                log("sniff: hooked " + cn);
                 hookClass(clazz);
             } catch (Throwable t) {
-                log("hook class fail " + cn + " : " + t);
+                log("sniff fail " + cn + " : " + t);
             }
         }
     }
 
     private void hookClass(Class<?> clazz) {
-        Method[] methods = clazz.getDeclaredMethods();
-        for (Method m : methods) {
+        for (Method m : clazz.getDeclaredMethods()) {
             if (m.isSynthetic()) continue;
             if (Modifier.isAbstract(m.getModifiers())) continue;
             if (!interesting(m.getName())) continue;
@@ -170,17 +196,6 @@ public class VcommHook implements IXposedHookLoadPackage {
                 });
             } catch (Throwable t) {
                 log("hook method fail " + clazz.getName() + "#" + m.getName() + " : " + t);
-            }
-        }
-        for (Constructor<?> c : clazz.getDeclaredConstructors()) {
-            try {
-                XposedBridge.hookMethod(c, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        report(param);
-                    }
-                });
-            } catch (Throwable ignored) {
             }
         }
     }
@@ -213,52 +228,72 @@ public class VcommHook implements IXposedHookLoadPackage {
 
     // ------------------------------------------------------------ Responder
 
-    private void responder(XC_LoadPackage.LoadPackageParam lp) {
+    private void responder(ClassLoader cl) {
         try {
-            Class<?> clazz = XposedHelpers.findClassIfExists(CLS_TEL_DMTP, lp.classLoader);
-            if (clazz == null) {
-                log("responder: " + CLS_TEL_DMTP + " 不存在，跳过");
+            Class<?> telCls = XposedHelpers.findClassIfExists(CLS_TEL_DMTP, cl);
+            Class<?> provCls = XposedHelpers.findClassIfExists(CLS_PROVIDER, cl);
+            Class<?> wrapCls = XposedHelpers.findClassIfExists(CLS_WRAP, cl);
+            if (telCls == null || provCls == null || wrapCls == null) {
+                log("responder: 类不全 tel=" + (telCls != null) + " prov=" + (provCls != null)
+                        + " wrap=" + (wrapCls != null));
                 return;
             }
 
-            Method target = null;
-            for (Method m : clazz.getDeclaredMethods()) {
+            final ClassLoader loader = cl;
+
+            // 入口1：OplusTelephonyDmtpClient#onReceive(DmtpMessageWrap)
+            boolean hooked1 = false;
+            for (Method m : telCls.getDeclaredMethods()) {
                 if (m.getName().equals("onReceive") && m.getParameterTypes().length == 1) {
-                    target = m;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                onInbound(param, loader, null);
+                            } catch (Throwable t) {
+                                log("responder1 error: " + t);
+                            }
+                        }
+                    });
+                    hooked1 = true;
                     break;
                 }
             }
-            if (target == null) {
-                for (Method m : clazz.getMethods()) {
-                    if (m.getName().equals("onReceive") && m.getParameterTypes().length == 1) {
-                        target = m;
-                        break;
-                    }
+
+            // 入口2：DmtpProviderClient#onMessage(int, DmtpMessageWrap)
+            boolean hooked2 = false;
+            for (Method m : provCls.getDeclaredMethods()) {
+                if (m.getName().equals("onMessage") && m.getParameterTypes().length == 2) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (param.args.length < 2) return;
+                                onInbound(param, loader, param.args[1]);
+                            } catch (Throwable t) {
+                                log("responder2 error: " + t);
+                            }
+                        }
+                    });
+                    hooked2 = true;
+                    break;
                 }
             }
-            if (target == null) {
-                log("responder: 没找到 onReceive(DmtpMessageWrap)，只抓包");
-                return;
-            }
-            final ClassLoader cl = lp.classLoader;
-            XposedBridge.hookMethod(target, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        onDmtpInbound(param, cl);
-                    } catch (Throwable t) {
-                        log("responder error: " + t);
-                    }
-                }
-            });
-            log("responder: installed on " + target.getDeclaringClass().getSimpleName() + "#onReceive");
+
+            log("responder: installed onReceive=" + hooked1 + " onMessage=" + hooked2
+                    + " providerClass=" + provCls.getName());
         } catch (Throwable t) {
             log("responder install fail: " + t);
         }
     }
 
-    private void onDmtpInbound(XC_MethodHook.MethodHookParam param, ClassLoader cl) {
-        Object wrap = param.args[0];
+    /**
+     * @param param       被 hook 的方法参数
+     * @param wrapOverride 若入口是 onMessage(int, wrap)，wrap 在 args[1]
+     */
+    private void onInbound(XC_MethodHook.MethodHookParam param, ClassLoader cl, Object wrapOverride) {
+        Object wrap = wrapOverride != null ? wrapOverride
+                : (param.args != null && param.args.length > 0 ? param.args[0] : null);
         if (wrap == null) return;
 
         int msgId;
@@ -270,33 +305,42 @@ public class VcommHook implements IXposedHookLoadPackage {
             return;
         }
 
+        int wh = System.identityHashCode(wrap);
+        synchronized (SEEN_WRAPS) {
+            if (SEEN_WRAPS.contains(wh)) return;   // 两个入口都会看到同一条，去重
+            if (SEEN_WRAPS.size() > 512) SEEN_WRAPS.clear();
+            SEEN_WRAPS.add(wh);
+        }
+
         log("[rx] msgId=" + msgId + " len=" + (data == null ? 0 : data.length)
                 + " hex=" + hex(data, 40));
 
         if (!respondEnabled()) return;
+        if (msgId != MSG_SIM_STATUS_REQ) {
+            if (msgId == MSG_ICCID_IO_REQ) log("[rx] 3000 ICCID IO 请求（暂不代答）");
+            if (msgId == MSG_IMSI_REQ) log("[rx] 3004 IMSI 请求（暂不代答）");
+            return;
+        }
 
-        if (msgId == MSG_SIM_STATUS_REQ) {
-            Context ctx = safeContext(param.thisObject);
-            byte[] payload = buildSimStatusResponse(cl, ctx);
-            if (payload == null) {
-                log("[respond] 3003 build FAILED，不代答（保持原行为）");
-                return;
-            }
-            try {
-                Object rc = XposedHelpers.callMethod(param.thisObject, "sendResponse", wrap, payload);
-                log("[respond] 3003 ok rc=" + rc + " len=" + payload.length);
-                param.setResult(null);   // 吃掉原实现，避免重复应答
-            } catch (Throwable t) {
-                log("[respond] sendResponse FAIL: " + t);
-            }
-        } else if (msgId == MSG_ICCID_IO_REQ) {
-            log("[respond] 收到 3000(ICCID IO 请求)，暂不代答，只记录 payload");
-        } else if (msgId == MSG_IMSI_REQ) {
-            log("[respond] 收到 3004(IMSI 请求)，暂不代答，只记录 payload");
+        Context ctx = safeContext(param.thisObject);
+        byte[] payload = buildSimStatusResponse(cl, ctx);
+        if (payload == null) {
+            log("[respond] 3003 build FAILED，保持原行为");
+            return;
+        }
+
+        // 回包：优先在调用方对象上调 sendResponse(wrap, byte[])
+        Object target = param.thisObject;
+        try {
+            XposedHelpers.callMethod(target, "sendResponse", wrap, payload);
+            log("[respond] 3003 ok via " + target.getClass().getSimpleName()
+                    + "#sendResponse len=" + payload.length);
+            param.setResult(null);
+        } catch (Throwable t) {
+            log("[respond] sendResponse FAIL: " + t);
         }
     }
 
-    /** 组 VirtualTelephony$IccCardStatusResponse 并序列化成 byte[] */
     private byte[] buildSimStatusResponse(ClassLoader cl, Context ctx) {
         try {
             Class<?> cResp = XposedHelpers.findClass(CLS_VT + "$IccCardStatusResponse", cl);
@@ -309,7 +353,6 @@ public class VcommHook implements IXposedHookLoadPackage {
             Class<?> cPerso = XposedHelpers.findClass(CLS_VT + "$PersoSubstate", cl);
             Class<?> cPlatform = XposedHelpers.findClass(CLS_VT + "$PlatformType", cl);
 
-            // ---- AppStatus(USIM / READY) ----
             Object ab = XposedHelpers.callStaticMethod(cApp, "newBuilder");
             Object usim = enumOf(cAppType, "APPTYPE_USIM");
             Object ready = enumOf(cAppState, "APPSTATE_READY");
@@ -320,7 +363,6 @@ public class VcommHook implements IXposedHookLoadPackage {
             XposedHelpers.callMethod(ab, "setPin1Replaced", 0);
             Object app = XposedHelpers.callMethod(ab, "build");
 
-            // ---- V1_0_CardStatus ----
             Object b0 = XposedHelpers.callStaticMethod(cV10, "newBuilder");
             Object present = enumOf(cCardState, "CARD_PRESENT");
             if (present != null) XposedHelpers.callMethod(b0, "setCardState", present);
@@ -330,7 +372,6 @@ public class VcommHook implements IXposedHookLoadPackage {
             XposedHelpers.callMethod(b0, "addApplications", app);
             Object base = XposedHelpers.callMethod(b0, "build");
 
-            // ---- V1_2_CardStatus ----
             Object b12 = XposedHelpers.callStaticMethod(cV12, "newBuilder");
             XposedHelpers.callMethod(b12, "setBase", base);
             XposedHelpers.callMethod(b12, "setPhysicalSlotId", 0);
@@ -340,7 +381,6 @@ public class VcommHook implements IXposedHookLoadPackage {
             }
             Object v12 = XposedHelpers.callMethod(b12, "build");
 
-            // ---- IccCardStatusResponse ----
             Object rb = XposedHelpers.callStaticMethod(cResp, "newBuilder");
             XposedHelpers.callMethod(rb, "setCardStatus", v12);
             XposedHelpers.callMethod(rb, "setSerial", SERIAL.incrementAndGet());
@@ -349,8 +389,7 @@ public class VcommHook implements IXposedHookLoadPackage {
             Object resp = XposedHelpers.callMethod(rb, "build");
 
             byte[] out = (byte[]) XposedHelpers.callMethod(resp, "toByteArray");
-            log("buildSimStatusResponse ok: iccid=" + (iccid == null ? "null" : mask(iccid))
-                    + " len=" + (out == null ? -1 : out.length));
+            log("buildSimStatusResponse ok: iccid=" + mask(iccid) + " len=" + (out == null ? -1 : out.length));
             return out;
         } catch (Throwable t) {
             log("buildSimStatusResponse FAIL: " + t);
@@ -364,7 +403,7 @@ public class VcommHook implements IXposedHookLoadPackage {
         for (Object o : cs) {
             if (o instanceof Enum && ((Enum<?>) o).name().equals(name)) return o;
         }
-        log("enum " + c.getSimpleName() + "." + name + " 不存在，用默认值 " + ((Enum<?>) cs[0]).name());
+        log("enum " + c.getSimpleName() + "." + name + " 不存在，用默认 " + ((Enum<?>) cs[0]).name());
         return cs[0];
     }
 
@@ -390,7 +429,7 @@ public class VcommHook implements IXposedHookLoadPackage {
             if (tm == null) return "";
             String s = tm.getSimSerialNumber();
             if (s == null || s.length() == 0) {
-                log("getSimSerialNumber() 为空（可能缺 READ_PHONE_STATE 或卡未就绪）");
+                log("getSimSerialNumber() 为空（可能缺 READ_PHONE_STATE）");
                 return "";
             }
             return s;
@@ -427,11 +466,11 @@ public class VcommHook implements IXposedHookLoadPackage {
             return s.length() > 120 ? s.substring(0, 120) + "…" : s;
         }
         if (o instanceof byte[]) return "bytes[" + ((byte[]) o).length + "]{" + hex((byte[]) o, 24) + "}";
-        if (o.getClass().getName().startsWith("com.oplus.dmtp.client.DmtpMessageWrap")) {
+        if (o.getClass().getName().endsWith("DmtpMessageWrap")) {
             try {
+                byte[] d = (byte[]) XposedHelpers.getObjectField(o, "data");
                 return "wrap{msgId=" + XposedHelpers.getIntField(o, "msgId")
-                        + ",len=" + (((byte[]) XposedHelpers.getObjectField(o, "data")) == null ? 0
-                        : ((byte[]) XposedHelpers.getObjectField(o, "data")).length) + "}";
+                        + ",len=" + (d == null ? 0 : d.length) + "}";
             } catch (Throwable ignored) {
             }
         }
