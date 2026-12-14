@@ -4,7 +4,13 @@
 → 原厂由 vendor `libqcrilNr.so` 的 `VirtualRILService` 应答，小米 vendor 没有这一段
 → 本模块在 `com.oplus.virtualcomm` 进程里用 Java 接管 SIM 状态应答（回 3003）。
 
-## 当前进度（v2）
+## 当前进度（v3）
+
+> **v3 变更**：实机确认 `com.oplus.virtualcomm` 没有独立进程，`OplusVirtualComm.apk` 的 dex/vdex
+> 是由 `com.android.phone`（uid 1001）进程**动态加载**的（`/proc/<pid>/maps` 可见
+> `OplusVirtualComm.vdex`）。v2 用 `lp.classLoader` 找类全是 `class NOT found`。
+> v3 改为 hook `ClassLoader.loadClass`，捕获到加载 `com.oplus.virtualcomm.*` 的 ClassLoader
+> 后再装 sniffer + responder。**作用域只需勾 `电话服务 com.android.phone`**。
 
 | 项 | 状态 |
 |---|---|
